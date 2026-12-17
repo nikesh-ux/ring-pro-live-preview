@@ -1,7 +1,7 @@
 // Live 3D preview of the backlit hand shot: a real 3D model you can turn, lit by the Blender render itself.
 //
 // Skin cannot be lit convincingly in real time (soft shadows, light inside the skin, the ring's shadow and glow on the finger), so the
-// hand's light is not computed here. Cycles baked it onto the hand's whole surface once for every 5 degrees of turn (hand_bake_web.py):
+// hand's light is not computed here. Cycles baked it onto the hand's whole surface once for every 2.5 degrees of turn (hand_bake_web.py, 144 angles):
 // assets/light/l###.jpg (all angles, half size, held in one texture array and cross-faded while turning) and h###.jpg (full size,
 // fetched for the angle the hand comes to rest on; it always rests on a baked angle). View 0 is the approved still.
 // The ring is polished metal, which has to answer to the exact viewing direction, so it IS live: every frame it mirrors the studio
@@ -60,20 +60,36 @@ void main(){
   #include <colorspace_fragment>
 }`});
 
-// ---- ring: a mirror of gold. It looks up the live picture of its surroundings (a cube map drawn from the ring's centre each frame),
-// stepping along the reflected ray with the stored distances so that fingers a few millimetres away sit where they should.
-const GU={uEnv:{value:null},uGold:{value:new THREE.Color()},uC:{value:new THREE.Vector3()},uBias:{value:P.bias},uGain:{value:P.envRing}};
+// ---- ring: a mirror of gold. It looks up the live picture of its surroundings (a cube map drawn from the ring's centre each frame,
+// with every pixel's distance from that centre). The reflected ray is walked outward in small steps until it passes behind something the
+// cube map shows (a finger a few millimetres away, the palm): that is what the gold mirrors there. A ray that meets nothing mirrors the
+// studio panorama directly. (An earlier, cheaper look-up guessed the hit from the stored distance alone; where a finger's outline cut
+// across the reflection the guess flipped from pixel to pixel and drew vertical streaks on the band.)
+const GU={uEnv:{value:null},uPano:{value:null},uGold:{value:new THREE.Color()},uC:{value:new THREE.Vector3()},uBias:{value:P.bias},uGain:{value:P.envRing},uThick:{value:qn('thick',.004)}};
 const goldMat=new THREE.ShaderMaterial({uniforms:GU,
   vertexShader:`varying vec3 vN;varying vec3 vW;
 void main(){vN=normalize(mat3(modelMatrix)*normal);vec4 w=modelMatrix*vec4(position,1.0);vW=w.xyz;gl_Position=projectionMatrix*viewMatrix*w;}`,
-  fragmentShader:`uniform samplerCube uEnv;uniform vec3 uGold;uniform vec3 uC;uniform float uBias,uGain;
+  fragmentShader:`uniform samplerCube uEnv;uniform sampler2D uPano;uniform vec3 uGold;uniform vec3 uC;uniform float uBias,uGain,uThick;
 varying vec3 vN;varying vec3 vW;
+vec3 pano(vec3 d){return texture2D(uPano,vec2(atan(d.z,d.x)*0.15915494+0.5,asin(clamp(d.y,-1.0,1.0))*0.31830989+0.5)).rgb;}
 void main(){
-  vec3 N=normalize(vN),V=normalize(cameraPosition-vW),R=reflect(-V,N),Qp=vW-uC,d=R;
-  float b=dot(Qp,R),qq=dot(Qp,Qp);
-  for(int i=0;i<3;i++){float r=textureLod(uEnv,d,0.0).a;d=normalize(Qp+(-b+sqrt(max(b*b-qq+r*r,0.0)))*R);}
-  float s=exp2(uBias);                                       // filter width from the smooth reflected ray, not from d: d jumps where a finger ends, and that jump would pick a coarse, blocky level
-  vec3 env=textureGrad(uEnv,d,dFdx(R)*s,dFdy(R)*s).rgb*uGain;
+  vec3 N=normalize(vN),V=normalize(cameraPosition-vW),R=reflect(-V,N),Qp=vW-uC;
+  float s=exp2(uBias);vec3 gx=dFdx(R)*s,gy=dFdy(R)*s;      // filter width from the smooth reflected ray
+  const int STEPS=30;float prevT=0.0,tEnd=0.25;bool hit=false;vec3 dh=R;
+  for(int i=0;i<STEPS;i++){
+    float u=float(i+1)/float(STEPS),tt=tEnd*u*u;vec3 Pm=Qp+tt*R;                    // steps of 0.3 mm beside the band, growing to 17 mm at the wrist
+    float back=length(Pm)-textureLod(uEnv,Pm,0.0).a;
+    if(back>0.0&&back<max(uThick,1.6*(tt-prevT))){                                  // just passed behind a surface: find where
+      float a=prevT,b=tt;
+      for(int j=0;j<5;j++){float m=0.5*(a+b);vec3 Q2=Qp+m*R;if(length(Q2)>textureLod(uEnv,Q2,0.0).a)b=m;else a=m;}
+      dh=normalize(Qp+b*R);hit=true;break;
+    }
+    prevT=tt;
+  }
+  vec3 env;
+  if(hit)env=textureGrad(uEnv,dh,gx,gy).rgb;
+  else env=pano(R);                                                              // nothing of the hand in the way: the studio itself
+  env*=uGain;
   float f=pow(1.0-clamp(dot(N,V),0.0,1.0),5.0);
   gl_FragColor=vec4((uGold+(vec3(1.0)-uGold)*f)*env,1.0);
   #include <tonemapping_fragment>
@@ -86,6 +102,11 @@ const prog=f=>{bar.style.width=(100*f).toFixed(1)+'%'};
 
 async function load(){
   S=await (await fetch('assets/scene.json',{cache:'no-store'})).json();LIGHT=await (await fetch('assets/light/index.json',{cache:'no-store'})).json();AV=(S.version||'1')+'-'+LIGHT.done.length;ringC=h2t(S.ring_centre);
+  // The light comes as 144 angles (2.5 degrees apart, so a slow turn does not step). All of them at half size are about 600 MB of
+  // graphics memory, so phones, tablets and low-memory machines take every other angle (?angles=72 or 144 forces either).
+  const NF=LIGHT.yaws,low=(navigator.deviceMemory&&navigator.deviceMemory<=4)||navigator.maxTouchPoints>1||/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent)||gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS)<NF;
+  const stride=Q.has('angles')?Math.max(1,Math.round(NF/qn('angles',NF))):(NF>72&&NF%2===0&&low?2:1);
+  LIGHT.file=i=>i*stride;LIGHT.done=LIGHT.done.filter(i=>i%stride===0).map(i=>i/stride);LIGHT.yaws=NF/stride;
   const N=LIGHT.yaws;STEP=2*Math.PI/N;HU.uMax.value=LIGHT.max;
   if(!LIGHT.done.length)throw new Error('no baked light in assets/light');
   const gltfP=new Promise((res,rej)=>new GLTFLoader().load('assets/hand_ring.glb?v='+AV,res,e=>{if(e.total)prog(.5*e.loaded/e.total)},rej));
@@ -102,7 +123,7 @@ async function load(){
     model.add(o);
   }
   model.position.copy(ringC).negate();pivot.position.copy(ringC);       // everything turns about the ring
-  renderer.toneMappingExposure=S.bright;HU.uRingC.value.copy(ringC);HU.clipR=rMax+.0004;
+  renderer.toneMappingExposure=S.bright;HU.uRingC.value.copy(ringC);HU.clipR=qn('clip',.0123);      // the mirror pass leaves out anything nearer the ring's centre than the band's outer face (12.47 mm). Skin that touches the band from outside (the next finger) stays in, so the gold mirrors it right up to the contact
   GU.uGold.value.setRGB(S.gold[0],S.gold[1],S.gold[2],THREE.LinearSRGBColorSpace);
 
   const at=new THREE.Texture(alb);at.flipY=false;at.colorSpace=THREE.SRGBColorSpace;at.generateMipmaps=true;at.minFilter=THREE.LinearMipmapLinearFilter;at.needsUpdate=true;
@@ -110,24 +131,34 @@ async function load(){
 
   // the studio the ring mirrors (dome + white backdrop as a mirror sees it), and the live cube picture taken from the ring's centre
   const [pw,ph]=S.pano;envTex=new THREE.DataTexture(new Uint16Array(envBuf),pw,ph,THREE.RGBAFormat,THREE.HalfFloatType);
-  envTex.mapping=THREE.EquirectangularReflectionMapping;envTex.colorSpace=THREE.LinearSRGBColorSpace;envTex.minFilter=envTex.magFilter=THREE.LinearFilter;envTex.needsUpdate=true;
+  envTex.mapping=THREE.EquirectangularReflectionMapping;envTex.colorSpace=THREE.LinearSRGBColorSpace;envTex.minFilter=envTex.magFilter=THREE.LinearFilter;envTex.wrapS=THREE.RepeatWrapping;envTex.needsUpdate=true;GU.uPano.value=envTex;
   cubeRT=new THREE.WebGLCubeRenderTarget(P.cube,{type:THREE.HalfFloatType,format:THREE.RGBAFormat,generateMipmaps:true,minFilter:THREE.LinearMipmapLinearFilter,magFilter:THREE.LinearFilter});
   cubeCam=new THREE.CubeCamera(.002,10,cubeRT);scene.add(cubeCam);GU.uEnv.value=cubeRT.texture;
 
   // the baked light: every angle, half size, in one texture array (filled straight from the decoded pictures)
-  const first=await bitmap('assets/light/l'+String(LIGHT.done[0]).padStart(3,'0')+'.jpg?v='+AV),W=first.width,H=first.height;
+  const lf=i=>'assets/light/l'+String(LIGHT.file(i)).padStart(3,'0')+'.jpg?v='+AV;
+  const first=await bitmap(lf(LIGHT.done[0])),W=first.width,H=first.height;
   const arr=new THREE.DataArrayTexture(null,W,H,N);arr.format=THREE.RGBAFormat;arr.type=THREE.UnsignedByteType;arr.minFilter=arr.magFilter=THREE.LinearFilter;
   arr.generateMipmaps=false;arr.source.dataReady=false;arr.needsUpdate=true;renderer.initTexture(arr);HU.uLight.value=arr;
   const wt=renderer.properties.get(arr).__webglTexture;
   const put=(layer,bmp)=>{gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D_ARRAY,wt);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL,gl.NONE);gl.texSubImage3D(gl.TEXTURE_2D_ARRAY,0,0,0,layer,W,H,1,gl.RGBA,gl.UNSIGNED_BYTE,bmp)};
   const cd=(a,b)=>{const d=Math.abs(a-b)%N;return Math.min(d,N-d)};
-  const nearest=i=>LIGHT.done.reduce((m,j)=>cd(i,j)<cd(i,m)?j:m,LIGHT.done[0]);      // while only some angles are baked, the others borrow the nearest
-  const users=new Map();for(let i=0;i<N;i++){const j=nearest(i);(users.get(j)||users.set(j,[]).get(j)).push(i)}
+  const near=set=>i=>set.reduce((m,j)=>cd(i,j)<cd(i,m)?j:m,set[0]);
+  const nearest=near(LIGHT.done);      // while only some angles are baked, the others borrow the nearest
+  // With more than 72 angles the even ones are loaded first and lent to their neighbours, so the hand appears after half the download;
+  // the odd ones follow in the background and take their places as they arrive.
+  const one=N>72?LIGHT.done.filter(i=>i%2===0):LIGHT.done,two=LIGHT.done.filter(i=>!one.includes(i)),near1=near(one);
+  const users=new Map();for(let i=0;i<N;i++){const j=near1(i);(users.get(j)||users.set(j,[]).get(j)).push(i)}
   let got=0;const todo=[...users.keys()];
   await Promise.all(Array.from({length:6},async()=>{
-    for(;;){const j=todo.shift();if(j===undefined)return;const bmp=j===LIGHT.done[0]?first:await bitmap('assets/light/l'+String(j).padStart(3,'0')+'.jpg?v='+AV);
+    for(;;){const j=todo.shift();if(j===undefined)return;const bmp=j===LIGHT.done[0]?first:await bitmap(lf(j));
       for(const i of users.get(j))put(i,bmp);bmp.close();prog(.55+.45*(++got/users.size))}}));
+  LIGHT.rest=(async()=>{const q=[...two];
+    await Promise.all(Array.from({length:4},async()=>{
+      for(;;){const j=q.shift();if(j===undefined)return;let bmp;try{bmp=await bitmap(lf(j))}catch(e){console.warn(e);continue}
+        put(j,bmp);for(let i=0;i<N;i++)if(!LIGHT.done.includes(i)&&nearest(i)===j)put(i,bmp);bmp.close();renderer.resetState();touch()}}));
+    LIGHT.complete=true})();
   renderer.resetState();LIGHT.nearest=nearest;
 
   // ---- the picture: bottom edge fixed above the model's cut, wide enough for the hand to turn in
@@ -143,7 +174,7 @@ const hiCache=new Map();let hiWant=-1,hiRaf=0;
 async function hiFor(i){
   if(!LIGHT.done.includes(i))i=LIGHT.nearest(i);
   if(hiCache.has(i))return hiCache.get(i);
-  const bmp=await bitmap('assets/light/h'+String(i).padStart(3,'0')+'.jpg?v='+AV),t=new THREE.Texture(bmp);
+  const bmp=await bitmap('assets/light/h'+String(LIGHT.file(i)).padStart(3,'0')+'.jpg?v='+AV),t=new THREE.Texture(bmp);
   t.flipY=false;t.generateMipmaps=true;t.minFilter=THREE.LinearMipmapLinearFilter;t.magFilter=THREE.LinearFilter;t.anisotropy=8;t.needsUpdate=true;renderer.initTexture(t);bmp.close();
   hiCache.set(i,t);if(hiCache.size>4){const k=[...hiCache.keys()].find(k=>k!==i&&k!==hiWant);hiCache.get(k).dispose();hiCache.delete(k)}
   return t;
@@ -201,7 +232,7 @@ function intro(){
 function done(){busy=false;if(!touched)hint.classList.add('on');replay.classList.add('on')}
 
 // ---- swivel: drag turns the hand under the pointer (left/right freely, up/down within a limit). On release it coasts to a stop on the
-// nearest baked angle (every 5 degrees), where the full-size light takes over: one decelerating move, no bounce.
+// nearest baked angle, where the full-size light takes over: one decelerating move, no bounce.
 let vel=0,lastT=0;const ptr=new Map();let pinch0=0,zoom0=1;
 const perPx=()=>Math.PI*2/(Math.max(stage.clientHeight*.95,320)*1.5);
 function glide(target,tau){
@@ -232,8 +263,8 @@ function release(e){
 stage.addEventListener('pointerup',release);stage.addEventListener('pointercancel',release);
 stage.addEventListener('wheel',e=>{e.preventDefault();if(busy||!ready)return;zoom=THREE.MathUtils.clamp(zoom*Math.exp(-e.deltaY*.0015),1,P.zoomMax);frame()},{passive:false});
 window.addEventListener('keydown',e=>{
-  if(busy||!ready)return;const near=Math.round(yaw/STEP)*STEP,s=Math.PI/72;
-  if(e.key==='ArrowRight')glide(near+3*STEP,140);else if(e.key==='ArrowLeft')glide(near-3*STEP,140);
+  if(busy||!ready)return;const near=Math.round(yaw/STEP)*STEP,s=Math.PI/72,k15=Math.max(1,Math.round(Math.PI/12/STEP))*STEP;      // arrow keys: 15 degrees a press
+  if(e.key==='ArrowRight')glide(near+k15,140);else if(e.key==='ArrowLeft')glide(near-k15,140);
   else if(e.key==='ArrowUp'){pitch=Math.max(-P.tiltMax,pitch-s);touch()}else if(e.key==='ArrowDown'){pitch=Math.min(P.tiltMax,pitch+s);touch()}else return;
   e.preventDefault();
 });
